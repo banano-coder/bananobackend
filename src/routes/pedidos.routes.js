@@ -628,14 +628,8 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
       [id_pedido, total]
     );
 
-    // Actualizar montos de todos los pagos: si aplica markup, todos los montos se inflan
-    // Esto es porque el frontend los envía deflactados (en monto base)
-    for (const p of paymentsList) {
-      if (appliesMarkup) {
-        p.monto_usd = +(p.monto_usd * incrementoFactor).toFixed(2);
-        p.monto_real = +(p.monto_real * incrementoFactor).toFixed(2);
-      }
-    }
+    // El frontend ahora envía los montos reales sin deflactar, así que no necesitamos inflarlos aquí.
+    // Solo debemos asegurar que la validación ocurra contra el total correcto.
 
     // Validar que la suma de pagos coincida con el total inflado (solo en modo pagos divididos)
     if (pagos && pagos.length > 0) {
