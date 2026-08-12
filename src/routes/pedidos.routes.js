@@ -516,7 +516,9 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
       const c = cuentaMap.get(p.id_cuenta);
       return c?.moneda === 'VES';
     });
-    const appliesMarkup = hayCashea || isOnlyVes;
+    
+    // Leer el valor enviado desde el frontend
+    const appliesMarkup = req.body.aplicar_porcentaje === true;
 
     let incrementoPct = 0;
     if (appliesMarkup) {
