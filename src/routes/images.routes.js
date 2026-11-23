@@ -1,29 +1,32 @@
 const { Router } = require('express');
 const path = require('path');
-const fs = require('fs');
 const multer = require('multer');
 const { pool } = require('../db/pool');
 const { requireAuth, requireRole } = require('../middlewares/requireAuth');
+const imagekit = require('../config/imagekit');
 
 const router = Router();
 
-const { storage, cloudinary } = require('../config/cloudinary');
-
-// --- Multer: almacenamiento en Cloudinary -----------------------------
+// --- Multer: almacenamiento en memoria para enviar el buffer a ImageKit ---
+const storage = multer.memoryStorage();
 const upload = multer({
   storage,
-  limits: { fileSize: 5 * 1024 * 1024 }
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB
+  fileFilter: (req, file, cb) => {
+    const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
+    if (allowed.includes(file.mimetype)) {
+      cb(null, true);
+    } else {
+      cb(new Error('Formato no permitido. Solo se aceptan imágenes JPG, PNG, WEBP o GIF.'));
+    }
+  }
 });
-
-// Helper: ya no hace falta armar la URL porque cloudinary la devuelve completa en req.file.path
-const publicUrl = (file) => file.path;
 
 // --- Endpoints --------------------------------------------------------
 
 /**
  * POST /api/products/:id/images
- * Sube imagen y la registra en BD.
- * Roles: admin, manager (crear)
+ * Sube imagen a ImageKit y la registra en BD.
  * Body form-data: field "image" (file)
  */
 router.post('/products/:id/images',
@@ -35,17 +38,32 @@ router.post('/products/:id/images',
       if (!Number.isInteger(idProd) || idProd <= 0) return res.status(400).json({ message: 'id inválido' });
       if (!req.file) return res.status(400).json({ message: 'Archivo "image" requerido' });
 
+      if (!process.env.IMAGEKIT_PRIVATE_KEY || !process.env.IMAGEKIT_PUBLIC_KEY || !process.env.IMAGEKIT_URL_ENDPOINT) {
+        return res.status(500).json({
+          message: 'ImageKit no está configurado. Por favor define IMAGEKIT_PUBLIC_KEY, IMAGEKIT_PRIVATE_KEY y IMAGEKIT_URL_ENDPOINT en el archivo .env'
+        });
+      }
+
       // Support for optional variant association
       let idVariante = req.body.id_variante_producto ? parseInt(req.body.id_variante_producto, 10) : null;
       if (idVariante && isNaN(idVariante)) idVariante = null;
 
-      const url = publicUrl(req.file);
+      // Subir archivo a ImageKit
+      const fileExt = path.extname(req.file.originalname) || '.jpg';
+      const safeBaseName = path.parse(req.file.originalname).name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const uniqueFileName = `p${idProd}_${Date.now()}_${safeBaseName}${fileExt}`;
+
+      const uploadResponse = await imagekit.upload({
+        file: req.file.buffer,
+        fileName: uniqueFileName,
+        folder: '/banano_products'
+      });
+
+      const url = uploadResponse.url;
 
       await client.query('BEGIN');
 
-      // ¿ya hay principal? (Global per product OR per variant? Let's keep "principal" per product for now, or complicated)
-      // Implementation: If I upload for a variant, does it become principal of the product? Maybe not automatically.
-      // Logic: LIMIT 1 scope.
+      // ¿Ya hay principal para este producto?
       const { rows: rp } = await client.query(
         `SELECT 1 FROM public.imagen_producto WHERE id_producto = $1 AND es_principal = true AND activo = true LIMIT 1`,
         [idProd]
@@ -59,11 +77,10 @@ router.post('/products/:id/images',
         [idProd, idVariante, url, esPrincipal]
       );
 
-
       await client.query('COMMIT');
       res.status(201).json({ message: 'Imagen subida', image: rows[0] });
     } catch (err) {
-      try { await pool.query('ROLLBACK'); } catch {}
+      try { await client.query('ROLLBACK'); } catch {}
       next(err);
     } finally { client.release(); }
   }
@@ -71,7 +88,6 @@ router.post('/products/:id/images',
 
 /**
  * GET /api/products/:id/images
- * Roles: admin, manager, vendedor, viewer (lectura)
  */
 router.get('/products/:id/images',
   async (req, res, next) => {
@@ -79,7 +95,6 @@ router.get('/products/:id/images',
       const idProd = parseInt(req.params.id, 10);
       if (!Number.isInteger(idProd) || idProd <= 0) return res.status(400).json({ message: 'id inválido' });
 
-      // Return all images for the product, including those assigned to variants
       const { rows } = await pool.query(
         `SELECT id_imagen_producto, id_producto, id_variante_producto, url, es_principal, activo
            FROM public.imagen_producto
@@ -94,8 +109,6 @@ router.get('/products/:id/images',
 
 /**
  * PATCH /api/products/:id/images/:imgId/principal
- * Establece imagen principal (pone las demás en false).
- * Roles: admin, manager
  */
 router.patch('/products/:id/images/:imgId/principal',
   async (req, res, next) => {
@@ -107,12 +120,14 @@ router.patch('/products/:id/images/:imgId/principal',
 
       await client.query('BEGIN');
 
-      // valida que la imagen pertenezca al producto
       const { rows: chk } = await client.query(
         `SELECT id_imagen_producto FROM public.imagen_producto WHERE id_imagen_producto=$1 AND id_producto=$2 AND activo=true`,
         [idImg, idProd]
       );
-      if (!chk.length) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Imagen no encontrada/activa' }); }
+      if (!chk.length) { 
+        await client.query('ROLLBACK'); 
+        return res.status(404).json({ message: 'Imagen no encontrada/activa' }); 
+      }
 
       await client.query(
         `UPDATE public.imagen_producto SET es_principal=false WHERE id_producto=$1`,
@@ -126,7 +141,7 @@ router.patch('/products/:id/images/:imgId/principal',
       await client.query('COMMIT');
       res.json({ message: 'Imagen establecida como principal' });
     } catch (err) {
-      try { await pool.query('ROLLBACK'); } catch {}
+      try { await client.query('ROLLBACK'); } catch {}
       next(err);
     } finally { client.release(); }
   }
@@ -134,8 +149,6 @@ router.patch('/products/:id/images/:imgId/principal',
 
 /**
  * DELETE /api/products/:id/images/:imgId
- * Baja lógica (activo=false). Opcional: borrar archivo físico.
- * Roles: admin, manager
  */
 router.delete('/products/:id/images/:imgId',
   async (req, res, next) => {
@@ -153,22 +166,27 @@ router.delete('/products/:id/images/:imgId',
           RETURNING url`,
         [idImg, idProd]
       );
-      if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Imagen no encontrada' }); }
+      if (!rows.length) { 
+        await client.query('ROLLBACK'); 
+        return res.status(404).json({ message: 'Imagen no encontrada' }); 
+      }
 
       await client.query('COMMIT');
 
-      // Borrar de Cloudinary:
+      // Intentar borrar de ImageKit si la URL pertenece a ImageKit
       try {
         const url = rows[0].url;
-        // Extraer public_id: "banano_products/p72_..."
-        const parts = url.split('/');
-        const filenameWithExtension = parts.pop(); // "p72_...jpg"
-        const folder = parts.pop(); // "banano_products"
-        const publicId = `${folder}/${filenameWithExtension.split('.')[0]}`;
-        
-        await cloudinary.uploader.destroy(publicId);
+        if (url && url.includes('imagekit.io') && process.env.IMAGEKIT_PRIVATE_KEY) {
+          const fileName = url.split('/').pop().split('?')[0];
+          const files = await imagekit.listFiles({
+            searchQuery: `name = "${fileName}"`
+          });
+          if (files && files.length > 0 && files[0].fileId) {
+            await imagekit.deleteFile(files[0].fileId);
+          }
+        }
       } catch (e) {
-        console.error("Error deleting from Cloudinary", e);
+        console.error("Error al eliminar imagen de ImageKit:", e.message);
       }
 
       res.json({ message: 'Imagen eliminada permanentemente' });
