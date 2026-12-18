@@ -1,13 +1,14 @@
 const { Router } = require('express');
 const path = require('path');
 const multer = require('multer');
+const { PutObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
 const { pool } = require('../db/pool');
 const { requireAuth, requireRole } = require('../middlewares/requireAuth');
-const imagekit = require('../config/imagekit');
+const { r2Client, bucketName, publicUrl: r2PublicUrl, hasUploadCredentials } = require('../config/r2');
 
 const router = Router();
 
-// --- Multer: almacenamiento en memoria para enviar el buffer a ImageKit ---
+// --- Multer: almacenamiento en memoria para enviar el buffer a Cloudflare R2 ---
 const storage = multer.memoryStorage();
 const upload = multer({
   storage,
@@ -22,12 +23,21 @@ const upload = multer({
   }
 });
 
+const isValidHttpUrl = (value) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 // --- Endpoints --------------------------------------------------------
 
 /**
  * POST /api/products/:id/images
- * Sube imagen a ImageKit y la registra en BD.
- * Body form-data: field "image" (file)
+ * Sube imagen a Cloudflare R2 o registra una URL directa (ej. https://*.r2.dev/...) en BD.
+ * Body form-data: field "image" (file) | JSON/form-data: field "url" (string)
  */
 router.post('/products/:id/images',
   upload.single('image'),
@@ -36,30 +46,45 @@ router.post('/products/:id/images',
     try {
       const idProd = parseInt(req.params.id, 10);
       if (!Number.isInteger(idProd) || idProd <= 0) return res.status(400).json({ message: 'id inválido' });
-      if (!req.file) return res.status(400).json({ message: 'Archivo "image" requerido' });
 
-      if (!process.env.IMAGEKIT_PRIVATE_KEY || !process.env.IMAGEKIT_PUBLIC_KEY || !process.env.IMAGEKIT_URL_ENDPOINT) {
-        return res.status(500).json({
-          message: 'ImageKit no está configurado. Por favor define IMAGEKIT_PUBLIC_KEY, IMAGEKIT_PRIVATE_KEY y IMAGEKIT_URL_ENDPOINT en el archivo .env'
-        });
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!req.file && !rawUrl) {
+        return res.status(400).json({ message: 'Archivo "image" o campo "url" requerido' });
       }
 
       // Support for optional variant association
-      let idVariante = req.body.id_variante_producto ? parseInt(req.body.id_variante_producto, 10) : null;
+      let idVariante = req.body?.id_variante_producto ? parseInt(req.body.id_variante_producto, 10) : null;
       if (idVariante && isNaN(idVariante)) idVariante = null;
 
-      // Subir archivo a ImageKit
-      const fileExt = path.extname(req.file.originalname) || '.jpg';
-      const safeBaseName = path.parse(req.file.originalname).name.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const uniqueFileName = `p${idProd}_${Date.now()}_${safeBaseName}${fileExt}`;
+      let url;
 
-      const uploadResponse = await imagekit.upload({
-        file: req.file.buffer,
-        fileName: uniqueFileName,
-        folder: '/banano_products'
-      });
+      if (req.file) {
+        if (!hasUploadCredentials || !r2Client) {
+          return res.status(500).json({
+            message: 'Cloudflare R2 no está configurado para subir archivos directamente. Define R2_ACCOUNT_ID (o R2_ENDPOINT), R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY y R2_BUCKET_NAME en el archivo .env, o envía directamente el campo "url".'
+          });
+        }
 
-      const url = uploadResponse.url;
+        const fileExt = path.extname(req.file.originalname) || '.jpg';
+        const safeBaseName = path.parse(req.file.originalname).name.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const objectKey = `banano_products/p${idProd}_${Date.now()}_${safeBaseName}${fileExt}`;
+
+        await r2Client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: objectKey,
+            Body: req.file.buffer,
+            ContentType: req.file.mimetype,
+          })
+        );
+
+        url = `${r2PublicUrl}/${objectKey}`;
+      } else {
+        if (!isValidHttpUrl(rawUrl)) {
+          return res.status(400).json({ message: 'La URL de la imagen no es válida' });
+        }
+        url = rawUrl;
+      }
 
       await client.query('BEGIN');
 
@@ -78,7 +103,7 @@ router.post('/products/:id/images',
       );
 
       await client.query('COMMIT');
-      res.status(201).json({ message: 'Imagen subida', image: rows[0] });
+      res.status(201).json({ message: 'Imagen registrada', image: rows[0] });
     } catch (err) {
       try { await client.query('ROLLBACK'); } catch {}
       next(err);
@@ -124,9 +149,9 @@ router.patch('/products/:id/images/:imgId/principal',
         `SELECT id_imagen_producto FROM public.imagen_producto WHERE id_imagen_producto=$1 AND id_producto=$2 AND activo=true`,
         [idImg, idProd]
       );
-      if (!chk.length) { 
-        await client.query('ROLLBACK'); 
-        return res.status(404).json({ message: 'Imagen no encontrada/activa' }); 
+      if (!chk.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Imagen no encontrada/activa' });
       }
 
       await client.query(
@@ -166,27 +191,31 @@ router.delete('/products/:id/images/:imgId',
           RETURNING url`,
         [idImg, idProd]
       );
-      if (!rows.length) { 
-        await client.query('ROLLBACK'); 
-        return res.status(404).json({ message: 'Imagen no encontrada' }); 
+      if (!rows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Imagen no encontrada' });
       }
 
       await client.query('COMMIT');
 
-      // Intentar borrar de ImageKit si la URL pertenece a ImageKit
+      // Intentar borrar de Cloudflare R2 si la URL pertenece a R2 y hay credenciales S3 configuradas
       try {
         const url = rows[0].url;
-        if (url && url.includes('imagekit.io') && process.env.IMAGEKIT_PRIVATE_KEY) {
-          const fileName = url.split('/').pop().split('?')[0];
-          const files = await imagekit.listFiles({
-            searchQuery: `name = "${fileName}"`
-          });
-          if (files && files.length > 0 && files[0].fileId) {
-            await imagekit.deleteFile(files[0].fileId);
+        const isR2Url = Boolean(url && (url.startsWith(r2PublicUrl) || url.includes('.r2.dev')));
+        if (isR2Url && hasUploadCredentials && r2Client) {
+          const parsedUrl = new URL(url);
+          const objectKey = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ''));
+          if (objectKey) {
+            await r2Client.send(
+              new DeleteObjectCommand({
+                Bucket: bucketName,
+                Key: objectKey,
+              })
+            );
           }
         }
       } catch (e) {
-        console.error("Error al eliminar imagen de ImageKit:", e.message);
+        console.error('Error al eliminar imagen de Cloudflare R2:', e.message);
       }
 
       res.json({ message: 'Imagen eliminada permanentemente' });
