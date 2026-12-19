@@ -782,7 +782,7 @@ router.get('/reports/sales-profit',
            SELECT 
              COALESCE(SUM(pi.cantidad * COALESCE(v.costo, 0)), 0)::float AS total_costo
            FROM public.pedido p
-           JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido
+           LEFT JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido AND COALESCE(pi.es_regalo, false) = false
            LEFT JOIN public.variante_producto v ON v.id_variante_producto = pi.id_variante_producto
            WHERE p.estado = 'concretado'
              AND p.created_at >= $1::timestamptz
@@ -822,7 +822,7 @@ router.get('/reports/sales-profit',
            p.monto_pago_real::float AS monto_pago_real,
            alm.nombre AS almacen_nombre
          FROM public.pedido p
-         JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido
+         LEFT JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido AND COALESCE(pi.es_regalo, false) = false
          LEFT JOIN public.variante_producto v ON v.id_variante_producto = pi.id_variante_producto
          LEFT JOIN public.almacen alm ON alm.id_almacen = p.id_almacen
          WHERE p.estado = 'concretado'
@@ -852,7 +852,7 @@ router.get('/reports/sales-profit',
              date_trunc('day', p.created_at) AS periodo,
              COALESCE(SUM(pi.cantidad * COALESCE(v.costo, 0)), 0)::float AS costos
            FROM public.pedido p
-           JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido
+           LEFT JOIN public.pedido_item pi ON pi.id_pedido = p.id_pedido AND COALESCE(pi.es_regalo, false) = false
            LEFT JOIN public.variante_producto v ON v.id_variante_producto = pi.id_variante_producto
            WHERE p.estado = 'concretado'
              AND p.created_at >= $1::timestamptz
@@ -926,7 +926,7 @@ router.get('/reports/commissions',
              bp.id_pedido,
              COALESCE(SUM(pi.cantidad * COALESCE(v.costo, 0)), 0) AS costo_total
            FROM base_pedidos bp
-           JOIN public.pedido_item pi ON bp.id_pedido = pi.id_pedido
+           LEFT JOIN public.pedido_item pi ON bp.id_pedido = pi.id_pedido AND COALESCE(pi.es_regalo, false) = false
            LEFT JOIN public.variante_producto v ON pi.id_variante_producto = v.id_variante_producto
            GROUP BY bp.id_pedido
          )

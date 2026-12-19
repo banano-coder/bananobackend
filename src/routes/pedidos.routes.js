@@ -385,7 +385,11 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
       if (!Number.isInteger(qty) || qty <= 0) {
         return res.status(400).json({ status: 'error', message: `Cantidad inválida para el ítem ${i + 1}` });
       }
-      normItems.push({ id_variante_producto: idVar, cantidad: qty });
+      normItems.push({
+        id_variante_producto: idVar,
+        cantidad: qty,
+        es_regalo: Boolean(it.es_regalo)
+      });
     }
     const ids = normItems.map(x => x.id_variante_producto);
 
@@ -396,6 +400,7 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
         vp.id_variante_producto,
         vp.sku,
         vp.precio_lista::numeric AS precio_lista,
+        COALESCE(vp.costo, 0)::float AS costo,
         vp.activo,
         p.nombre AS nombre_producto
       FROM public.variante_producto vp
@@ -509,16 +514,43 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
       }
     }
 
-    // 3.6 Leer porcentaje de incremento (aplica siempre que haya pagos Cashea, en Bs o USD)
+    // 3.6 Leer porcentaje de incremento (aplica siempre que haya pagos Cashea, en Bs o USD) y descuento en divisas
     const casheaCuentaIds = new Set([...cuentaMap.values()].filter(c => c.es_cashea).map(c => c.id_cuenta));
-    const hayCashea = paymentsList.some(p => casheaCuentaIds.has(p.id_cuenta));
-    const isOnlyVes = paymentsList.length > 0 && paymentsList.every(p => {
+    const isAllDivisas = paymentsList.length > 0 && paymentsList.every(p => {
       const c = cuentaMap.get(p.id_cuenta);
-      return c?.moneda === 'VES';
+      return c && !c.es_cashea && (c.moneda === 'USD' || c.moneda === 'COP');
     });
-    
-    // Leer el valor enviado desde el frontend
+
+    // Leer valores enviados desde el frontend
     const appliesMarkup = req.body.aplicar_porcentaje === true;
+    const appliesDiscount = req.body.aplicar_descuento === true;
+    const rawDiscountPct = req.body.descuento_pct != null ? parseFloat(req.body.descuento_pct) : 0;
+    const descuentoPct = (appliesDiscount && Number.isFinite(rawDiscountPct)) ? +rawDiscountPct.toFixed(2) : 0;
+
+    if (appliesDiscount && appliesMarkup) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        status: 'error',
+        message: 'No se puede aplicar descuento en divisas y porcentaje de incremento al mismo tiempo.'
+      });
+    }
+
+    if (appliesDiscount) {
+      if (!Number.isFinite(rawDiscountPct) || rawDiscountPct < 0 || rawDiscountPct > 100) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'error',
+          message: 'El porcentaje de descuento debe estar entre 0 y 100.'
+        });
+      }
+      if (descuentoPct > 0 && !isAllDivisas) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          status: 'error',
+          message: 'El descuento solo aplica cuando todos los pagos son en divisas (USD o COP), sin VES ni Cashea.'
+        });
+      }
+    }
 
     let incrementoPct = 0;
     if (appliesMarkup) {
@@ -527,22 +559,51 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
       incrementoPct = parseFloat(catalogoConfig.porcentaje_incremento_bcv || 0);
     }
     const incrementoFactor = 1 + (incrementoPct / 100);
+    const descuentoFactor = (appliesDiscount && descuentoPct > 0) ? (1 - (descuentoPct / 100)) : 1;
 
-    // Calcular el total base de la venta (en USD, precio lista sin incremento)
+    // Calcular el total base de la venta (en USD, precio lista sin incremento ni descuento; regalos = $0)
     let preTotalBase = 0;
+    let totalGiftCostUsd = 0;
+    const giftSummaryParts = [];
+
     const itemsWithPrices = normItems.map(it => {
       const v = mapVar.get(Number(it.id_variante_producto));
       const unit = Number(v.precio_lista || 0);
-      const sub = +(unit * it.cantidad).toFixed(2);
+      const costo = Number(v.costo || 0);
+      const esRegalo = Boolean(it.es_regalo);
+      const sub = esRegalo ? 0 : +(unit * it.cantidad).toFixed(2);
       preTotalBase += sub;
-      return { ...it, unit, sub, nombre_producto: v.nombre_producto, sku: v.sku };
+      if (esRegalo) {
+        totalGiftCostUsd += +(costo * it.cantidad).toFixed(2);
+        giftSummaryParts.push(`${it.cantidad}x ${v.nombre_producto}`);
+      }
+      return { ...it, unit, costo, sub, es_regalo: esRegalo, nombre_producto: v.nombre_producto, sku: v.sku };
     });
 
+    // Validar que el descuento no deje ningún producto pagado por debajo de su costo
+    if (appliesDiscount && descuentoPct > 0) {
+      for (const it of itemsWithPrices) {
+        if (it.es_regalo) continue;
+        const unitDiscounted = +(it.unit * descuentoFactor).toFixed(2);
+        if (it.costo > 0 && unitDiscounted < it.costo) {
+          const maxPct = it.unit > 0 ? Math.max(0, Math.floor(((it.unit - it.costo) / it.unit) * 10000) / 100) : 0;
+          await client.query('ROLLBACK');
+          return res.status(400).json({
+            status: 'error',
+            message: `El descuento del ${descuentoPct}% deja "${it.nombre_producto}" ($${unitDiscounted.toFixed(2)}) por debajo de su costo ($${it.costo.toFixed(2)}). Máximo permitido: ${maxPct.toFixed(2)}%.`
+          });
+        }
+      }
+    }
+
     // Para pagos sin lista dividida (fallback un solo pago)
+    const fallbackTotalUsd = appliesMarkup
+      ? +(preTotalBase * incrementoFactor).toFixed(2)
+      : +(preTotalBase * descuentoFactor).toFixed(2);
     if (!pagos || pagos.length === 0) {
-      paymentsList[0].monto_usd = preTotalBase;
+      paymentsList[0].monto_usd = fallbackTotalUsd;
       if (!paymentsList[0].monto_real) {
-        paymentsList[0].monto_real = +(preTotalBase * paymentsList[0].tasa_cambio).toFixed(2);
+        paymentsList[0].monto_real = +(fallbackTotalUsd * paymentsList[0].tasa_cambio).toFixed(2);
       }
     }
 
@@ -550,9 +611,6 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
     const totalCasheaBaseUsd = paymentsList
       .filter(p => casheaCuentaIds.has(p.id_cuenta))
       .reduce((sum, p) => sum + p.monto_usd, 0);
-
-    // Si aplica markup, toda la orden se infla
-    const totalPedido = appliesMarkup ? +(preTotalBase * incrementoFactor).toFixed(2) : preTotalBase;
 
     // Monto Cashea con incremento (para comisión)
     const totalCasheaInfladoUsd = appliesMarkup 
@@ -593,23 +651,34 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
     );
     const id_pedido = ped[0].id_pedido;
 
-    // 5. Insertar items (subtotal refleja el precio inflado proporcional a la porción Cashea)
+    // 5. Insertar items (subtotal refleja incremento BCV, descuento en divisas o regalo $0)
     const { aplicarMovimiento } = require('./inventario.routes');
     let total = 0;
 
     for (const it of itemsWithPrices) {
-      // Si appliesMarkup, TODOS los items se inflan para coincidir con totalPedido
-      const subInflado = appliesMarkup 
-        ? +(it.sub * incrementoFactor).toFixed(2)
-        : it.sub;
-      const comisionItem = +(subInflado * ratioCashea * 0.04).toFixed(2);
+      let unitFinal = it.unit;
+      let subFinal = it.sub;
+      let comisionItem = 0;
+
+      if (it.es_regalo) {
+        unitFinal = 0;
+        subFinal = 0;
+        comisionItem = 0;
+      } else if (appliesMarkup) {
+        unitFinal = +(it.unit * incrementoFactor).toFixed(2);
+        subFinal = +(it.sub * incrementoFactor).toFixed(2);
+        comisionItem = +(subFinal * ratioCashea * 0.04).toFixed(2);
+      } else if (appliesDiscount && descuentoPct > 0) {
+        unitFinal = +(it.unit * descuentoFactor).toFixed(2);
+        subFinal = +(it.sub * descuentoFactor).toFixed(2);
+      }
 
       await client.query(
-        `INSERT INTO public.pedido_item (id_pedido, id_variante_producto, nombre_producto, sku, cantidad, precio_unitario, subtotal, comision_cashea)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [id_pedido, it.id_variante_producto, it.nombre_producto, it.sku, it.cantidad, appliesMarkup ? +(it.unit * incrementoFactor).toFixed(2) : it.unit, subInflado, comisionItem]
+        `INSERT INTO public.pedido_item (id_pedido, id_variante_producto, nombre_producto, sku, cantidad, precio_unitario, subtotal, comision_cashea, es_regalo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [id_pedido, it.id_variante_producto, it.nombre_producto, it.sku, it.cantidad, unitFinal, subFinal, comisionItem, it.es_regalo]
       );
-      total += subInflado;
+      total = +(total + subFinal).toFixed(2);
 
       await aplicarMovimiento({
         client,
@@ -617,23 +686,50 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
         idAlmacen: idAlmacen,
         tipo: 'salida',
         cantidad: it.cantidad,
-        motivo: `Venta POS Pedido #${id_pedido}`,
+        motivo: it.es_regalo ? `Obsequio POS Pedido #${id_pedido}` : `Venta POS Pedido #${id_pedido}`,
         refExterna: `PED-${id_pedido}`,
         costoUnitario: null,
         actorId: idUsuario
       });
     }
 
-    // Actualizar total_estimado con el precio inflado
+    const descuentoMontoUsd = (appliesDiscount && descuentoPct > 0)
+      ? Math.max(0, +(preTotalBase - total).toFixed(2))
+      : 0;
+
+    // Actualizar total_estimado y descuento en pedido
     await client.query(
-      `UPDATE public.pedido SET total_estimado = $2 WHERE id_pedido = $1`,
-      [id_pedido, total]
+      `UPDATE public.pedido SET total_estimado = $2, descuento_pct = $3, descuento_monto_usd = $4 WHERE id_pedido = $1`,
+      [id_pedido, total, descuentoPct, descuentoMontoUsd]
     );
 
-    // El frontend ahora envía los montos reales sin deflactar, así que no necesitamos inflarlos aquí.
-    // Solo debemos asegurar que la validación ocurra contra el total correcto.
+    // Registrar gasto de obsequios (costo de productos regalados) sin descontar dinero de cuentas
+    if (totalGiftCostUsd > 0) {
+      let catGiftId = null;
+      const { rows: catRows } = await client.query(
+        `SELECT id_categoria_gasto FROM public.categoria_gasto WHERE nombre = 'Obsequios / Promociones' AND eliminado = false LIMIT 1`
+      );
+      if (catRows.length > 0) {
+        catGiftId = catRows[0].id_categoria_gasto;
+      } else {
+        const { rows: newCat } = await client.query(
+          `INSERT INTO public.categoria_gasto (nombre, descripcion, icono, color)
+           VALUES ('Obsequios / Promociones', 'Costo de productos entregados gratuitamente como obsequio o muestra.', 'Gift', '#ec4899')
+           RETURNING id_categoria_gasto`
+        );
+        catGiftId = newCat[0].id_categoria_gasto;
+      }
 
-    // Validar que la suma de pagos coincida con el total inflado (solo en modo pagos divididos)
+      const rawConcepto = `Obsequio en Venta POS #${id_pedido}: ${giftSummaryParts.join(', ')}`;
+      const conceptoGasto = rawConcepto.length > 250 ? `${rawConcepto.slice(0, 247)}...` : rawConcepto;
+      await client.query(
+        `INSERT INTO public.gasto (id_categoria_gasto, monto_usd, tasa_cambio, monto_real, id_cuenta, id_almacen, id_usuario, id_pedido, concepto, fecha_gasto)
+         VALUES ($1, $2, 1.0000, $2, NULL, $3, $4, $5, $6, CURRENT_DATE)`,
+        [catGiftId, +totalGiftCostUsd.toFixed(2), idAlmacen, idUsuario, id_pedido, conceptoGasto]
+      );
+    }
+
+    // Validar que la suma de pagos coincida con el total final (solo en modo pagos divididos)
     if (pagos && pagos.length > 0) {
       const totalPagadoUsd = paymentsList.reduce((sum, p) => sum + p.monto_usd, 0);
       if (Math.abs(totalPagadoUsd - total) >= 0.02) {
@@ -652,6 +748,7 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
 
     // 6 & 7. Registrar transacciones de caja y actualizar saldos
     for (const p of paymentsList) {
+      if (p.monto_usd <= 0 && total === 0) continue;
       const cuenta = cuentaMap.get(p.id_cuenta);
       const isCashea = cuenta.es_cashea;
       // La comisión se calcula sobre el monto inflado ya actualizado en p.monto_usd
@@ -699,7 +796,14 @@ router.post('/pos/checkout', requireAuth, requireRole('admin', 'manager', 'vende
           cliente_nombre,
           total,
           incrementoPct,
-          items: normItems,
+          descuentoPct,
+          descuentoMontoUsd,
+          totalGiftCostUsd: +totalGiftCostUsd.toFixed(2),
+          items: itemsWithPrices.map(i => ({
+            id_variante_producto: i.id_variante_producto,
+            cantidad: i.cantidad,
+            es_regalo: i.es_regalo
+          })),
           pagos: paymentsList,
           id_almacen: idAlmacen
         })
@@ -803,7 +907,9 @@ router.get('/pedidos/:id', requireAuth, requireRole('admin', 'manager', 'vendedo
              p.id_almacen, alm.nombre AS almacen_nombre,
              p.id_cuenta, cta.nombre AS cuenta_nombre,
              p.id_usuario, usr.nombre AS vendedor_nombre,
-             p.moneda_pago, p.tasa_cambio::float AS tasa_cambio, p.monto_pago_real::float AS monto_pago_real
+             p.moneda_pago, p.tasa_cambio::float AS tasa_cambio, p.monto_pago_real::float AS monto_pago_real,
+             COALESCE(p.descuento_pct, 0)::float AS descuento_pct,
+             COALESCE(p.descuento_monto_usd, 0)::float AS descuento_monto_usd
       FROM public.pedido p
       LEFT JOIN public.almacen alm ON alm.id_almacen = p.id_almacen
       LEFT JOIN public.cuenta cta ON cta.id_cuenta = p.id_cuenta
@@ -824,6 +930,7 @@ router.get('/pedidos/:id', requireAuth, requireRole('admin', 'manager', 'vendedo
       `
       SELECT pi.id_pedido_item, pi.id_variante_producto, pi.nombre_producto, pi.sku,
              pi.precio_unitario::float AS precio_unitario, pi.cantidad, pi.subtotal::float AS subtotal,
+             COALESCE(pi.es_regalo, false) AS es_regalo,
              COALESCE(v.costo, 0)::float AS costo_unitario
       FROM public.pedido_item pi
       LEFT JOIN public.variante_producto v ON v.id_variante_producto = pi.id_variante_producto
@@ -1011,9 +1118,14 @@ async function anularPedidoInterno({ client, idPedido, actorId, motivo, desconta
     }
   }
 
-  // 4. Cambiar estado
+  // 4. Cambiar estado y anular gastos de obsequio vinculados si existen
   await client.query(
     `UPDATE public.pedido SET estado = 'anulado', updated_at = NOW() WHERE id_pedido = $1`,
+    [idPedido]
+  );
+
+  await client.query(
+    `UPDATE public.gasto SET eliminado = true, updated_at = NOW() WHERE id_pedido = $1 AND eliminado = false`,
     [idPedido]
   );
 

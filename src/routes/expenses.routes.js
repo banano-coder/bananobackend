@@ -262,13 +262,15 @@ router.get('/expenses', requireAuth, async (req, res, next) => {
     // Obtener datos paginados y ordenados
     const { rows: data } = await pool.query(
       `SELECT g.id_gasto, g.monto_usd::float AS monto_usd, g.tasa_cambio::float AS tasa_cambio, g.monto_real::float AS monto_real,
-              g.concepto, g.fecha_gasto::text AS fecha_gasto, g.id_cuenta, c.nombre AS cuenta_nombre, c.moneda AS cuenta_moneda,
+              g.concepto, g.fecha_gasto::text AS fecha_gasto, g.id_cuenta,
+              COALESCE(c.nombre, 'Inventario (Obsequio)') AS cuenta_nombre,
+              COALESCE(c.moneda, 'USD') AS cuenta_moneda,
               g.id_categoria_gasto, cat.nombre AS categoria_nombre, cat.icono AS categoria_icono, cat.color AS categoria_color,
               g.id_almacen, alm.nombre AS almacen_nombre,
               g.id_usuario, u.nombre AS usuario_nombre, g.created_at
        FROM public.gasto g
        JOIN public.categoria_gasto cat ON cat.id_categoria_gasto = g.id_categoria_gasto
-       JOIN public.cuenta c ON c.id_cuenta = g.id_cuenta
+       LEFT JOIN public.cuenta c ON c.id_cuenta = g.id_cuenta
        LEFT JOIN public.almacen alm ON alm.id_almacen = g.id_almacen
        LEFT JOIN public.usuario u ON u.id_usuario = g.id_usuario
        ${whereClause}
@@ -464,46 +466,54 @@ router.delete('/expenses/:id', requireAuth, requireRole('admin', 'manager'), asy
       return res.status(409).json({ message: 'El gasto ya se encuentra anulado' });
     }
 
-    // 2. Obtener y bloquear la cuenta para el reingreso de dinero
-    const { rows: cRows } = await client.query(
-      `SELECT id_cuenta, nombre, moneda, saldo::float AS saldo, activo, eliminado 
-       FROM public.cuenta 
-       WHERE id_cuenta = $1 AND eliminado = false 
-       FOR UPDATE`,
-      [gasto.id_cuenta]
-    );
-
-    if (!cRows.length) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ message: 'Cuenta bancaria asociada no encontrada' });
-    }
-
-    const cuenta = cRows[0];
-    const nuevoSaldo = +(cuenta.saldo + gasto.monto_real).toFixed(2);
     const userId = req.user.id || req.user.sub;
+    let cuentaNombre = 'Inventario (Obsequio)';
+    let nuevoSaldo = null;
+    let idTransaccionReversion = null;
 
-    // 3. Modificar saldo
-    await client.query(
-      `UPDATE public.cuenta 
-       SET saldo = $2, updated_at = NOW() 
-       WHERE id_cuenta = $1`,
-      [gasto.id_cuenta, nuevoSaldo]
-    );
+    if (gasto.id_cuenta) {
+      // 2. Obtener y bloquear la cuenta para el reingreso de dinero
+      const { rows: cRows } = await client.query(
+        `SELECT id_cuenta, nombre, moneda, saldo::float AS saldo, activo, eliminado 
+         FROM public.cuenta 
+         WHERE id_cuenta = $1 AND eliminado = false 
+         FOR UPDATE`,
+        [gasto.id_cuenta]
+      );
 
-    // 4. Registrar en transacciones de caja (ingreso/reversión)
-    const { rows: tRows } = await client.query(
-      `INSERT INTO public.transaccion_caja (id_cuenta, tipo, monto_usd, tasa_cambio, monto_real, concepto, id_usuario)
-       VALUES ($1, 'ingreso', $2, $3, $4, $5, $6)
-       RETURNING id_transaccion`,
-      [
-        gasto.id_cuenta,
-        gasto.monto_usd,
-        gasto.tasa_cambio,
-        gasto.monto_real,
-        `Reversión Gasto: [${gasto.categoria_nombre}] - ${gasto.concepto}`,
-        userId
-      ]
-    );
+      if (!cRows.length) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ message: 'Cuenta bancaria asociada no encontrada' });
+      }
+
+      const cuenta = cRows[0];
+      cuentaNombre = cuenta.nombre;
+      nuevoSaldo = +(cuenta.saldo + gasto.monto_real).toFixed(2);
+
+      // 3. Modificar saldo
+      await client.query(
+        `UPDATE public.cuenta 
+         SET saldo = $2, updated_at = NOW() 
+         WHERE id_cuenta = $1`,
+        [gasto.id_cuenta, nuevoSaldo]
+      );
+
+      // 4. Registrar en transacciones de caja (ingreso/reversión)
+      const { rows: tRows } = await client.query(
+        `INSERT INTO public.transaccion_caja (id_cuenta, tipo, monto_usd, tasa_cambio, monto_real, concepto, id_usuario)
+         VALUES ($1, 'ingreso', $2, $3, $4, $5, $6)
+         RETURNING id_transaccion`,
+        [
+          gasto.id_cuenta,
+          gasto.monto_usd,
+          gasto.tasa_cambio,
+          gasto.monto_real,
+          `Reversión Gasto: [${gasto.categoria_nombre}] - ${gasto.concepto}`,
+          userId
+        ]
+      );
+      idTransaccionReversion = tRows[0].id_transaccion;
+    }
 
     // 5. Marcar gasto como eliminado
     await client.query(
@@ -522,13 +532,13 @@ router.delete('/expenses/:id', requireAuth, requireRole('admin', 'manager'), asy
         JSON.stringify({
           id_gasto: id,
           id_cuenta: gasto.id_cuenta,
-          cuenta_nombre: cuenta.nombre,
+          cuenta_nombre: cuentaNombre,
           categoria_nombre: gasto.categoria_nombre,
           monto_usd: gasto.monto_usd,
           tasa_cambio: gasto.tasa_cambio,
           monto_real: gasto.monto_real,
           concepto: gasto.concepto,
-          id_transaccion_reversion: tRows[0].id_transaccion
+          id_transaccion_reversion: idTransaccionReversion
         })
       ]
     );
@@ -537,7 +547,7 @@ router.delete('/expenses/:id', requireAuth, requireRole('admin', 'manager'), asy
     res.status(200).json({
       message: 'Gasto anulado correctamente',
       id_gasto: id,
-      saldo_devuelto: gasto.monto_real,
+      saldo_devuelto: gasto.id_cuenta ? gasto.monto_real : 0,
       nuevo_saldo: nuevoSaldo
     });
 
